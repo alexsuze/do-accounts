@@ -114,22 +114,29 @@ public class CardStatementService {
         return new Unbilled(items, owed(items));
     }
 
-    /** 每張信用卡最近一張還沒繳清的帳單（總覽用） */
-    public List<StatementView> open(String userId) {
+    /** 總覽用：一張信用卡最近一張未繳清的帳單，以及所有未繳清帳單的剩餘合計（已出帳未繳） */
+    public record OpenBill(String accountId, BigDecimal outstanding, StatementView latest) {}
+
+    /** 每張信用卡最近一張還沒繳清的帳單與已出帳未繳合計（總覽用） */
+    public List<OpenBill> open(String userId) {
         List<CardStatement> all = repo.findByUserId(userId);
         Map<String, BigDecimal> paid = paidBy(userId, all);
         Map<String, Account> cards = new HashMap<>();
         for (Account a : accounts.list(userId, false)) if ("credit_card".equals(a.kind)) cards.put(a.id, a);
         Map<String, StatementView> latest = new HashMap<>();
+        Map<String, BigDecimal> outstanding = new HashMap<>();
         for (CardStatement s : all) {
             Account card = cards.get(s.accountId);
             if (card == null) continue;
             StatementView v = view(s, card, paid);
             if (PAID.equals(v.status())) continue;
+            outstanding.merge(card.id, v.remaining(), BigDecimal::add);
             StatementView cur = latest.get(card.id);
             if (cur == null || v.closedOn().compareTo(cur.closedOn()) > 0) latest.put(card.id, v);
         }
-        return latest.values().stream().sorted(Comparator.comparing(StatementView::dueDate, Comparator.nullsLast(String::compareTo))).toList();
+        return latest.values().stream()
+                .sorted(Comparator.comparing(StatementView::dueDate, Comparator.nullsLast(String::compareTo)))
+                .map(v -> new OpenBill(v.accountId(), outstanding.get(v.accountId()), v)).toList();
     }
 
     // ---------- 寫入 ----------

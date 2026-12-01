@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { daysUntil, nextDueDate, owedOf } from './statement.js'
+import { daysUntil, nextDueDate, owedOf, unbilledBalance } from './statement.js'
 
 const item = (id, amount) => ({ id, transaction: { id }, amount })
 
@@ -29,4 +29,10 @@ test('daysUntil', () => {
   assert.equal(daysUntil('2026-12-15', '2026-12-01'), 14)
   assert.equal(daysUntil('2026-11-30', '2026-12-01'), -1)
   assert.equal(daysUntil('', '2026-12-01'), null)
+})
+
+test('unbilledBalance：餘額扣掉已出帳未繳', () => {
+  assert.equal(unbilledBalance('-71178', '71178'), '0')
+  assert.equal(unbilledBalance('-71678', '71178'), '-500')
+  assert.equal(unbilledBalance('-1000.5', null), '-1000.5')
 })

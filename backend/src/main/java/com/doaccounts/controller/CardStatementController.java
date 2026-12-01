@@ -52,9 +52,9 @@ public class CardStatementController {
         service.delete(user.id, accountId, id);
     }
 
-    /** 每張信用卡最近一張還沒繳清的帳單（總覽） */
+    /** 每張信用卡最近一張還沒繳清的帳單與已出帳未繳合計（總覽） */
     @GetMapping("/api/statements/open")
-    public List<StatementView> open(@RequestAttribute(AuthFilter.USER) User user) {
+    public List<CardStatementService.OpenBill> open(@RequestAttribute(AuthFilter.USER) User user) {
         return service.open(user.id);
     }
 }

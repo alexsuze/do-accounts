@@ -26,12 +26,16 @@
                 <span class="size-1.5 rounded-full bg-accent" aria-hidden="true" />
                 <span class="mr-auto truncate">{{ a.name }}</span>
                 <span v-if="a.currency !== d.base_currency" class="num text-xs text-muted">{{ approx(a) }}</span>
-                <Amount :value="a.balance" :currency="a.currency" sign="auto" :plain="Number(a.balance) >= 0" class="text-sm font-medium" />
+                <template v-if="bills[a.id]">
+                  <span class="text-xs text-muted">未出帳</span>
+                  <Amount :value="unbilledBalance(a.balance, bills[a.id].outstanding)" :currency="a.currency" sign="auto" :plain="Number(unbilledBalance(a.balance, bills[a.id].outstanding)) >= 0" class="text-sm font-medium" />
+                </template>
+                <Amount v-else :value="a.balance" :currency="a.currency" sign="auto" :plain="Number(a.balance) >= 0" class="text-sm font-medium" />
               </RouterLink>
-              <RouterLink v-if="bills[a.id]" :to="`/accounts/${a.id}`" :aria-label="`${a.name} 帳單未繳 ${formatAmount(bills[a.id].remaining, a.currency)}`"
+              <RouterLink v-if="bills[a.id]" :to="`/accounts/${a.id}`" :aria-label="`${a.name} 帳單未繳 ${formatAmount(bills[a.id].outstanding, a.currency)}`"
                 class="num flex min-h-11 items-center gap-2 rounded-[10px] border border-dashed border-line px-3 text-xs text-muted no-underline hover:text-text">
                 <span class="mr-auto truncate">帳單{{ bills[a.id].due_date ? ` · 繳款期限 ${shortDate(bills[a.id].due_date)}` : '' }}<span v-if="dueText(bills[a.id])" :class="dueTone(bills[a.id])"> {{ dueText(bills[a.id]) }}</span></span>
-                <span>未繳 {{ formatAmount(bills[a.id].remaining, a.currency) }}</span>
+                <span>未繳 {{ formatAmount(bills[a.id].outstanding, a.currency) }}</span>
               </RouterLink>
             </template>
           </div>
@@ -110,7 +114,7 @@ import { useClock } from '../composables/useClock'
 import { formatAmount } from '../utils/money'
 import { budgetTone } from '../utils/charts'
 import { shortDate, today } from '../utils/date'
-import { daysUntil } from '../utils/statement'
+import { daysUntil, unbilledBalance } from '../utils/statement'
 
 // 總覽（SA FR-7）：外幣帳戶依最新匯率換算後併入淨資產
 const RANGES = [{ value: '6', label: '6M' }, { value: '12', label: '12M' }, { value: '0', label: 'ALL' }]
@@ -164,7 +168,8 @@ async function load () {
 // 信用卡最近一張未繳清的帳單（SD 4.12）
 async function loadBills () {
   const { data } = await api.get('/statements/open', { silent: true }).catch(() => ({ data: [] }))
-  bills.value = Object.fromEntries(data.map(s => [s.account_id, s]))
+  // { 帳戶 id: 最近一張未繳帳單（due_date…）＋ outstanding（所有未繳帳單的剩餘合計） }
+  bills.value = Object.fromEntries(data.map(o => [o.account_id, { ...o.latest, outstanding: o.outstanding }]))
 }
 const dueText = (s) => {
   const n = daysUntil(s.due_date, today())

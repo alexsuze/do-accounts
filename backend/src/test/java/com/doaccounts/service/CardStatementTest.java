@@ -103,6 +103,7 @@ class CardStatementTest {
         eq("400", v.paid());
         eq("600", v.remaining());
         assertEquals(1, f.statementService.open(ME).size());
+        eq("600", f.statementService.open(ME).getFirst().outstanding());
 
         pay("600", s.id());
         v = f.statementService.list(ME, card.id).getFirst();
@@ -172,10 +173,14 @@ class CardStatementTest {
         var s = f.statementService.create(ME, cube.id, new CreateRequest(ids, "2026-12-13", null));
         eq("71178", s.amount());
         assertEquals("2026-11-09", s.periodFrom());
+        // 結帳後再刷一筆：已出帳未繳 71,178，餘額 −71,678，總覽顯示未出帳 −500
+        f.txService.create(ME, Fixture.expense(cube.id, food.id, "500", "2026-12-02"));
+        var open = f.statementService.open(ME).stream().filter(o -> o.accountId().equals(cube.id)).findFirst().orElseThrow();
+        eq("71178", open.outstanding());
         var d = f.statementService.detail(ME, cube.id, s.id());
         assertEquals(3, d.items().size());
         assertEquals("opening", d.items().getFirst().type());
-        assertTrue(f.statementService.unbilled(ME, cube.id).items().isEmpty(), "期初欠款只會進一張帳單");
+        assertTrue(f.statementService.unbilled(ME, cube.id).items().stream().noneMatch(i -> "opening".equals(i.type())), "期初欠款只會進一張帳單");
 
         // 已算成前期已繳的轉帳不能再指定帳單
         var r = Fixture.transfer(bank.id, cube.id, "76559", null, null, "2026-11-13");
