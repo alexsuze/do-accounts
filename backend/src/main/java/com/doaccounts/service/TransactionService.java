@@ -259,13 +259,13 @@ public class TransactionService {
         if (requested == null) {
             if (t.statementId == null) return null;
             try {
-                return statements.forPayment(userId, t.statementId, to.id).id;
+                return statements.forPayment(userId, t.statementId, to.id, null).id;
             } catch (ResponseStatusException e) {
                 return null;
             }
         }
         if (requested.isBlank()) return null;
-        return on("statement_id", () -> statements.forPayment(userId, requested, to.id).id);
+        return on("statement_id", () -> statements.forPayment(userId, requested, to.id, t.id).id);
     }
 
     private static <T> T on(String field, java.util.function.Supplier<T> s) {

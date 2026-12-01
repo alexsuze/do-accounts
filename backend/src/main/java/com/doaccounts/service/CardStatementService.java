@@ -21,7 +21,8 @@ import java.util.Set;
 
 /**
  * 信用卡手動結帳（SA FR-2.9～2.11、SD 4.12）。
- * 不依結帳日自動切期間：使用者按「結帳」時，從「還沒進過帳單」的交易中勾選，合計後固定成一張帳單。
+ * 不依結帳日自動切期間：使用者按「結帳」時，從「還沒進過帳單」的項目中勾選，合計後固定成一張帳單。
+ * 項目包含期初欠款（第一次）、消費與退款、沒指定帳單的繳款（前期已繳），和銀行「上期應繳 − 已繳 + 本期消費」一致。
  * 繳卡費是轉帳（不計入收支），以 transactions.statement_id 連到帳單，繳款狀態由這些轉帳即時算出。
  */
 @Service
@@ -30,6 +31,11 @@ public class CardStatementService {
     public static final String UNPAID = "unpaid";
     public static final String PARTIAL = "partial";
     public static final String PAID = "paid";
+    /** 結帳時代表「期初欠款」的項目 id */
+    public static final String OPENING = "opening";
+    public static final String TYPE_OPENING = "opening";
+    public static final String TYPE_SPENDING = "spending";
+    public static final String TYPE_PAYMENT = "payment";
 
     private final CardStatementRepository repo;
     private final LedgerQueries ledger;
@@ -41,8 +47,15 @@ public class CardStatementService {
         this.accounts = accounts;
     }
 
-    /** 帳單中的一筆交易；amount 為這筆對信用卡的影響（消費為負、退款為正） */
-    public record Item(Transaction transaction, BigDecimal amount) {}
+    /**
+     * 帳單中的一個項目；amount 為對信用卡的影響（欠款、消費為負，退款、繳款為正）。
+     * type：opening（期初欠款，transaction 為 null）／spending（消費與退款）／payment（沒指定帳單的繳款，當作前期已繳）
+     */
+    public record Item(String id, String type, Transaction transaction, BigDecimal amount) {
+        static Item of(Transaction t, BigDecimal amount, String type) {
+            return new Item(t.id, type, t, amount);
+        }
+    }
 
     /** 還沒結帳的交易與合計應繳（正數為欠款） */
     public record Unbilled(List<Item> items, BigDecimal total) {}
@@ -71,24 +84,33 @@ public class CardStatementService {
         Map<String, Transaction> byId = new HashMap<>();
         ledger.findByIds(userId, s.transactionIds).forEach(t -> byId.put(t.id, t));
         // 已刪除的交易不列出（帳單金額仍以結帳當下為準）
-        List<Item> items = s.transactionIds.stream().map(byId::get).filter(t -> t != null)
-                .map(t -> new Item(t, billable(t, card.id))).toList();
+        List<Item> items = new ArrayList<>();
+        if (s.openingAmount != null) items.add(new Item(OPENING, TYPE_OPENING, null, s.openingAmount));
+        s.transactionIds.stream().map(byId::get).filter(t -> t != null).forEach(t -> items.add(Item.of(t, cardEffect(t, card.id), typeOf(t, card.id))));
         return new StatementDetail(view(s, card, paidBy(s, payments)), items, payments);
     }
 
-    /** 還沒進過任何帳單的消費與退款（繳卡費等轉入不算），舊到新 */
+    /**
+     * 還沒進過任何帳單的項目，舊到新：期初欠款（還沒有帳單包含時）、消費與退款、沒指定帳單的繳款（前期已繳）。
+     * 已指定帳單的繳款不列出（它們是在繳那張帳單）。
+     */
     public Unbilled unbilled(String userId, String accountId) {
         Account card = card(userId, accountId);
+        List<CardStatement> existing = repo.findByUserIdAndAccountIdOrderByClosedOnDesc(userId, card.id);
         Set<String> billed = new HashSet<>();
-        for (CardStatement s : repo.findByUserIdAndAccountIdOrderByClosedOnDesc(userId, card.id)) billed.addAll(s.transactionIds);
+        for (CardStatement s : existing) billed.addAll(s.transactionIds);
         List<Item> items = new ArrayList<>();
         for (Transaction t : ledger.byAccount(userId, card.id)) {
-            if (billed.contains(t.id)) continue;
-            BigDecimal amt = billable(t, card.id);
-            if (amt == null) continue;
-            items.add(new Item(t, amt));
+            if (billed.contains(t.id) || t.statementId != null) continue;
+            BigDecimal amt = cardEffect(t, card.id);
+            if (amt == null || amt.signum() == 0) continue;
+            items.add(Item.of(t, amt, typeOf(t, card.id)));
         }
-        items.sort(Comparator.comparing((Item i) -> i.transaction().date).thenComparing(i -> i.transaction().id));
+        items.sort(Comparator.comparing((Item i) -> i.transaction().date).thenComparing(Item::id));
+        boolean openingBilled = existing.stream().anyMatch(s -> s.openingAmount != null);
+        if (!openingBilled && card.openingBalance != null && card.openingBalance.signum() != 0) {
+            items.addFirst(new Item(OPENING, TYPE_OPENING, null, card.openingBalance));
+        }
         return new Unbilled(items, owed(items));
     }
 
@@ -117,7 +139,7 @@ public class CardStatementService {
         Set<String> ids = new LinkedHashSet<>(req == null || req.transactionIds() == null ? List.of() : req.transactionIds());
         if (ids.isEmpty()) throw unprocessable("請至少勾選一筆交易");
         Map<String, Item> available = new HashMap<>();
-        for (Item i : unbilled(userId, card.id).items()) available.put(i.transaction().id, i);
+        for (Item i : unbilled(userId, card.id).items()) available.put(i.id(), i);
         List<Item> picked = new ArrayList<>();
         for (String id : ids) {
             Item i = available.get(id);
@@ -134,9 +156,13 @@ public class CardStatementService {
         s.closedOn = Dates.today().toString();
         s.dueDate = due;
         s.amount = owed(picked);
-        s.transactionIds = new ArrayList<>(ids);
-        s.periodFrom = picked.stream().map(i -> i.transaction().date).min(String::compareTo).orElse(null);
-        s.periodTo = picked.stream().map(i -> i.transaction().date).max(String::compareTo).orElse(null);
+        s.openingAmount = picked.stream().filter(i -> TYPE_OPENING.equals(i.type())).map(Item::amount).findFirst().orElse(null);
+        s.transactionIds = new ArrayList<>(picked.stream().filter(i -> i.transaction() != null).map(Item::id).toList());
+        String openingDate = s.openingAmount == null ? null : card.openingDate;
+        s.periodFrom = java.util.stream.Stream.concat(picked.stream().filter(i -> i.transaction() != null).map(i -> i.transaction().date),
+                java.util.stream.Stream.ofNullable(openingDate)).min(String::compareTo).orElse(null);
+        s.periodTo = java.util.stream.Stream.concat(picked.stream().filter(i -> i.transaction() != null).map(i -> i.transaction().date),
+                java.util.stream.Stream.ofNullable(openingDate)).max(String::compareTo).orElse(null);
         s.note = note;
         s = repo.save(s);
         return view(s, card, Map.of());
@@ -152,27 +178,40 @@ public class CardStatementService {
         repo.delete(s);
     }
 
-    /** 轉帳要繳的帳單：必須是自己的，而且是轉入的那張信用卡（TransactionService 呼叫） */
-    public CardStatement forPayment(String userId, String statementId, String toAccountId) {
+    /**
+     * 轉帳要繳的帳單：必須是自己的，而且是轉入的那張信用卡（TransactionService 呼叫）。
+     * 已經在某張帳單裡算成「前期已繳」的轉帳不能再指定帳單，否則會重複扣。
+     */
+    public CardStatement forPayment(String userId, String statementId, String toAccountId, String transactionId) {
         CardStatement s = repo.findById(statementId).filter(x -> userId.equals(x.userId))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到此帳單"));
         if (!s.accountId.equals(toAccountId)) throw unprocessable("繳費的帳單必須屬於轉入的信用卡");
+        if (transactionId != null && repo.findByUserIdAndAccountIdOrderByClosedOnDesc(userId, toAccountId).stream()
+                .anyMatch(x -> x.transactionIds.contains(transactionId))) {
+            throw unprocessable("這筆轉帳已在帳單中算成前期已繳，不能再指定帳單");
+        }
         return s;
     }
 
     // ---------- 計算 ----------
 
-    /** 交易對信用卡的影響（不含轉入，也就是繳卡費）；與這張卡無關或只有轉入時回 null */
-    static BigDecimal billable(Transaction t, String cardId) {
+    /** 交易對信用卡的影響（這張卡所有分錄的合計）；與這張卡無關時回 null */
+    static BigDecimal cardEffect(Transaction t, String cardId) {
         BigDecimal sum = null;
         for (Entry e : t.entries) {
-            if (!cardId.equals(e.accountId) || Transaction.ROLE_TRANSFER_IN.equals(e.role)) continue;
+            if (!cardId.equals(e.accountId)) continue;
             sum = sum == null ? e.amount : sum.add(e.amount);
         }
         return sum;
     }
 
-    /** 應繳 = −(消費與退款的合計)；消費是負的，所以欠款為正 */
+    /** 只有轉入（繳卡費）的是繳款，其他是消費與退款 */
+    static String typeOf(Transaction t, String cardId) {
+        boolean onlyIn = t.entries.stream().filter(e -> cardId.equals(e.accountId)).allMatch(e -> Transaction.ROLE_TRANSFER_IN.equals(e.role));
+        return onlyIn ? TYPE_PAYMENT : TYPE_SPENDING;
+    }
+
+    /** 應繳 = −(項目合計)：欠款與消費是負的，所以應繳為正 */
     private static BigDecimal owed(List<Item> items) {
         return items.stream().map(Item::amount).reduce(BigDecimal.ZERO, BigDecimal::add).negate();
     }

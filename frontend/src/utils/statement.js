@@ -8,11 +8,18 @@ export const STATUS = {
   paid: { label: '已繳清', tone: 'inc' }
 }
 
+/** 結帳項目的分區（後端 Item.type） */
+export const ITEM_GROUPS = [
+  { type: 'opening', label: '期初欠款', hint: '開始記帳前就欠的金額（帳戶初始餘額），只會進一張帳單' },
+  { type: 'spending', label: '消費與退款', hint: '' },
+  { type: 'payment', label: '沒指定帳單的繳款', hint: '之前轉進這張卡、沒有選帳單的繳款，當作前期已繳從應繳扣除' }
+]
+
 /**
- * 勾選交易的應繳合計（字串）。amount 是交易對信用卡的影響：消費為負、退款為正，應繳 = −合計。
+ * 勾選項目的應繳合計（字串）。amount 是對信用卡的影響：欠款、消費為負，退款、繳款為正，應繳 = −合計。
  */
 export function owedOf (items, selected) {
-  const sum = items.filter(i => selected.has(i.transaction.id))
+  const sum = items.filter(i => selected.has(i.id))
     .reduce((s, i) => s.plus(new Decimal(i.amount)), new Decimal(0))
   return sum.neg().toString()
 }

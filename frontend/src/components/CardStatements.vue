@@ -4,7 +4,7 @@
       <h2 class="m-0 mr-auto font-head text-base font-semibold">帳單</h2>
       <AppButton v-if="!account.archived_at" size="sm" @click="closing = true"><ReceiptText :size="16" aria-hidden="true" />結帳</AppButton>
     </div>
-    <EmptyState v-if="loaded && !list.length" title="還沒有帳單" text="按「結帳」把目前的消費整理成一張帳單，之後轉帳時可以選擇繳哪一張。" :icon="ReceiptText" />
+    <EmptyState v-if="loaded && !list.length" title="還沒有帳單" text="按「結帳」把目前的欠款與消費整理成一張帳單，之後轉帳時可以選擇繳哪一張。" :icon="ReceiptText" />
     <ul v-else class="m-0 p-0">
       <li v-for="s in list" :key="s.id" class="list-none border-b border-line last:border-b-0">
         <div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3">
@@ -31,13 +31,16 @@
           <template v-else>
             <h3 class="lbl m-0 mb-1">帳單內容</h3>
             <ul class="m-0 p-0">
-              <li v-for="i in detail.items" :key="i.transaction.id" class="flex min-h-10 list-none items-center gap-3 text-sm">
-                <span class="num w-12 shrink-0 text-xs text-muted">{{ shortDate(i.transaction.date) }}</span>
-                <button type="button" class="min-w-0 flex-1 truncate text-left text-text" @click="ui.openTx({ transaction: i.transaction })">{{ i.transaction.title }}</button>
+              <li v-for="i in detail.items" :key="i.id" class="flex min-h-10 list-none items-center gap-3 text-sm">
+                <span class="num w-12 shrink-0 text-xs text-muted">{{ shortDate(i.transaction?.date ?? account.opening_date) }}</span>
+                <button v-if="i.transaction" type="button" class="min-w-0 flex-1 truncate text-left text-text" @click="ui.openTx({ transaction: i.transaction })">
+                  {{ i.transaction.title }}<span v-if="i.type === 'payment'" class="text-xs text-muted"> · 前期已繳</span>
+                </button>
+                <span v-else class="min-w-0 flex-1 truncate">期初欠款<span class="text-xs text-muted"> · 初始餘額</span></span>
                 <Amount :value="i.amount" :currency="s.currency" />
               </li>
             </ul>
-            <p v-if="detail.items.length < s.count" class="m-0 mt-1 text-xs text-muted">有 {{ s.count - detail.items.length }} 筆交易已被刪除，帳單金額仍以結帳時為準。</p>
+            <p v-if="detail.items.filter(i => i.transaction).length < s.count" class="m-0 mt-1 text-xs text-muted">有 {{ s.count - detail.items.filter(i => i.transaction).length }} 筆交易已被刪除，帳單金額仍以結帳時為準。</p>
             <h3 class="lbl m-0 mt-3 mb-1">繳費紀錄</h3>
             <p v-if="!detail.payments.length" class="m-0 text-sm text-muted">還沒有繳費。</p>
             <ul v-else class="m-0 p-0">

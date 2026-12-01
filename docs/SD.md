@@ -397,8 +397,9 @@ erDiagram
 | account_id | string | 信用卡帳戶（kind = `credit_card`） |
 | closed_on | string | 結帳日：按下「結帳」那天（台北時間） |
 | due_date | string / null | 繳款期限 |
-| amount | Decimal128 | 應繳金額（帳戶幣別），結帳當下固定：−(勾選交易對這張卡的影響合計)；退款大於消費時為負 |
-| transaction_ids | string[] | 帳單內的交易；一筆交易只會在一張帳單 |
+| amount | Decimal128 | 應繳金額（帳戶幣別），結帳當下固定：−(勾選項目對這張卡的影響合計)；退款、繳款大於欠款時為負 |
+| opening_amount | Decimal128 / null | 帳單包含的期初欠款（帳戶初始餘額，結帳當下固定）；每張卡只會有一張帳單包含 |
+| transaction_ids | string[] | 帳單內的交易（消費、退款，以及當作前期已繳的繳款）；一筆交易只會在一張帳單 |
 | period_from / period_to | string | 帳單內交易的最早、最晚日期 |
 | note | string | |
 | created_at | Date | |
@@ -562,13 +563,13 @@ public record TransactionRequest(
 | 方法 | 路徑 | 說明 |
 |---|---|---|
 | GET | `/api/accounts/{id}/statements` | 帳單列表（新到舊）：`[{ id, account_id, account_name, currency, closed_on, due_date, amount, paid, remaining, status: unpaid / partial / paid, period_from, period_to, count, note }]`；非信用卡回 422 |
-| GET | `/api/accounts/{id}/statements/unbilled` | 還沒進過帳單的交易：`{ items: [{ transaction, amount }], total }`；amount 為對這張卡的影響（消費負、退款正），不含轉入（繳卡費）；total 為應繳 |
-| POST | `/api/accounts/{id}/statements` | 結帳 `{ transaction_ids, due_date, note }`；有交易已在其他帳單或已刪除 → 409 |
-| GET | `/api/accounts/{id}/statements/{sid}` | `{ statement, items: [{ transaction, amount }], payments: [transaction] }`；已刪除的交易不列出 |
+| GET | `/api/accounts/{id}/statements/unbilled` | 還沒進過帳單的項目：`{ items: [{ id, type: opening / spending / payment, transaction, amount }], total }`；opening 為期初欠款（id = `opening`，transaction 為 null），payment 為沒指定帳單的繳款；amount 為對這張卡的影響（欠款、消費負，退款、繳款正）；total 為應繳 |
+| POST | `/api/accounts/{id}/statements` | 結帳 `{ transaction_ids, due_date, note }`（期初欠款以 `opening` 表示）；有項目已在其他帳單或已刪除 → 409 |
+| GET | `/api/accounts/{id}/statements/{sid}` | `{ statement, items: [{ id, type, transaction, amount }], payments: [transaction] }`；已刪除的交易不列出 |
 | DELETE | `/api/accounts/{id}/statements/{sid}` | 只有沒有繳費紀錄的帳單能刪除，否則 422 |
 | GET | `/api/statements/open` | 每張信用卡最近一張未繳清的帳單（總覽） |
 
-轉帳的 `POST／PUT /api/transactions` body 可帶 `statement_id`：指定繳哪一張帳單（必須是轉入的那張卡的帳單，否則 422）；空字串取消對應；不帶（null）維持原本的對應，原本的對應不再適用時自動取消（表格編輯、匯入都不帶）。
+轉帳的 `POST／PUT /api/transactions` body 可帶 `statement_id`：指定繳哪一張帳單（必須是轉入的那張卡的帳單，且這筆轉帳沒有在帳單中算成前期已繳，否則 422）；空字串取消對應；不帶（null）維持原本的對應，原本的對應不再適用時自動取消（表格編輯、匯入都不帶）。
 
 ---
 
@@ -852,9 +853,9 @@ sequenceDiagram
 
 ### 4.12 信用卡手動結帳（`CardStatementService`）
 
-- **不自動切期間**：使用者決定何時結帳、哪些交易進帳單。未結帳 = 這張卡的交易中，有非 `transfer_in` 分錄、且不在任何帳單 `transaction_ids` 裡的；每筆的金額 = 這些分錄的合計（消費負、退款正）。繳卡費（轉入）不算消費。
+- **不自動切期間**：使用者決定何時結帳、哪些項目進帳單。未結帳項目有三種：期初欠款（帳戶初始餘額不為 0、且還沒有帳單包含時）；消費與退款（這張卡的交易，不是只有轉入）；沒指定帳單的繳款（只有轉入、`statement_id` 為 null，當作前期已繳）。已在任何帳單 `transaction_ids` 裡的、已指定帳單的繳款都不列出。每項金額 = 這張卡分錄的合計。應繳 = 期初欠款 + 消費 − 退款 − 前期已繳，與銀行「上期應繳 − 已繳 + 本期消費」一致：開始記帳時的初始餘額通常包含上一期帳單與本期已刷的部分，上一期繳清後，第一張帳單就等於銀行這期的帳單。
 - **結帳**：前端預設全選，可取消勾選；後端重新確認勾選的都還是未結帳（否則 409），金額固定為 −合計。之後修改或刪除其中的交易不改帳單金額，帳單明細只列出還存在的交易。
-- **繳費**：仍是轉帳（不計入收支，避免同一筆錢算兩次支出），以 `statement_id` 連到帳單。已繳 = 這些轉帳轉入這張卡的金額；剩餘 = max(0, 應繳 − 已繳)；狀態：剩餘 0 → 已繳清，已繳 0 → 未繳，其他 → 部分繳。
+- **繳費**：仍是轉帳（不計入收支，避免同一筆錢算兩次支出），以 `statement_id` 連到帳單；已在帳單中算成前期已繳的轉帳不能再指定帳單（避免重複扣）。已繳 = 這些轉帳轉入這張卡的金額；剩餘 = max(0, 應繳 − 已繳)；狀態：剩餘 0 → 已繳清，已繳 0 → 未繳，其他 → 部分繳。
 - **刪除**：只限沒有繳費紀錄的帳單；刪除後交易回到未結帳。
 - **畫面**：信用卡帳戶頁的「帳單」區（結帳視窗、展開帳單內容與繳費紀錄、繳費按鈕、刪除）；記帳視窗轉入信用卡時多一個「繳費」下拉（選帳單且金額空白時帶入剩餘金額）；明細列標示「繳卡費」；總覽信用卡下方顯示最近一張未繳清帳單。繳款期限預設值依帳戶的繳款日算出今天以後最近的一天（`utils/statement.js`）。
 
