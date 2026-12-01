@@ -175,6 +175,12 @@ public class LedgerQueries {
     }
 
     /** 某使用者的全部交易，舊到新（備份、匯出） */
+    /** 繳這些帳單的轉帳（transactions.statement_id，SD 2.12） */
+    public List<Transaction> payments(String userId, Collection<String> statementIds) {
+        if (statementIds.isEmpty()) return List.of();
+        return mongo.find(Query.query(where("user_id").is(userId).and("statement_id").in(statementIds)).with(OLDEST_FIRST), Transaction.class);
+    }
+
     public List<Transaction> all(String userId) {
         return mongo.find(Query.query(where("user_id").is(userId)).with(OLDEST_FIRST), Transaction.class);
     }

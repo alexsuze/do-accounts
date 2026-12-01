@@ -23,6 +23,8 @@
         <StatCard label="交易筆數" :value="String(ledger?.total ?? 0)" />
       </section>
 
+      <CardStatements v-if="account.kind === 'credit_card'" :account="account" />
+
       <AppCard class="flex flex-col gap-3">
         <div class="flex flex-wrap items-center gap-3">
           <h2 class="m-0 mr-auto font-head text-base font-semibold">每日餘額</h2>
@@ -72,6 +74,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChevronLeft, Plus } from 'lucide-vue-next'
 import BalanceChart from '../components/BalanceChart.vue'
+import CardStatements from '../components/CardStatements.vue'
 import Amount from '../components/ui/Amount.vue'
 import AppButton from '../components/ui/AppButton.vue'
 import AppCard from '../components/ui/AppCard.vue'
@@ -116,7 +119,7 @@ function counterpart (t) {
   if (t.kind !== 'transfer') return categories.path(t.category_id)
   const other = t.entries.find(e => e.account_id !== id.value && e.role !== 'fee')
   const out = t.entries.find(e => e.role === 'transfer_out')?.account_id === id.value
-  return `轉帳 ${out ? '→' : '←'} ${accounts.byId(other?.account_id)?.name ?? '?'}`
+  return `${t.statement_id ? '繳卡費' : '轉帳'} ${out ? '→' : '←'} ${accounts.byId(other?.account_id)?.name ?? '?'}`
 }
 
 async function load () {

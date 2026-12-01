@@ -20,13 +20,20 @@
         <div class="grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-x-6 gap-y-4">
           <div v-for="g in visibleGroups" :key="g.value" class="flex flex-col gap-1">
             <div class="flex justify-between py-1"><span class="lbl">{{ g.label }} · {{ g.en }}</span></div>
-            <RouterLink v-for="a in g.items" :key="a.id" :to="`/accounts/${a.id}`"
-              class="flex min-h-11 items-center gap-2.5 rounded-[10px] bg-panel2 px-3 text-text no-underline hover:brightness-110">
-              <span class="size-1.5 rounded-full bg-accent" aria-hidden="true" />
-              <span class="mr-auto truncate">{{ a.name }}</span>
-              <span v-if="a.currency !== d.base_currency" class="num text-xs text-muted">{{ approx(a) }}</span>
-              <Amount :value="a.balance" :currency="a.currency" sign="auto" :plain="Number(a.balance) >= 0" class="text-sm font-medium" />
-            </RouterLink>
+            <template v-for="a in g.items" :key="a.id">
+              <RouterLink :to="`/accounts/${a.id}`"
+                class="flex min-h-11 items-center gap-2.5 rounded-[10px] bg-panel2 px-3 text-text no-underline hover:brightness-110">
+                <span class="size-1.5 rounded-full bg-accent" aria-hidden="true" />
+                <span class="mr-auto truncate">{{ a.name }}</span>
+                <span v-if="a.currency !== d.base_currency" class="num text-xs text-muted">{{ approx(a) }}</span>
+                <Amount :value="a.balance" :currency="a.currency" sign="auto" :plain="Number(a.balance) >= 0" class="text-sm font-medium" />
+              </RouterLink>
+              <RouterLink v-if="bills[a.id]" :to="`/accounts/${a.id}`" :aria-label="`${a.name} 帳單未繳 ${formatAmount(bills[a.id].remaining, a.currency)}`"
+                class="num flex min-h-11 items-center gap-2 rounded-[10px] border border-dashed border-line px-3 text-xs text-muted no-underline hover:text-text">
+                <span class="mr-auto truncate">帳單{{ bills[a.id].due_date ? ` · 繳款期限 ${shortDate(bills[a.id].due_date)}` : '' }}<span v-if="dueText(bills[a.id])" :class="dueTone(bills[a.id])"> {{ dueText(bills[a.id]) }}</span></span>
+                <span>未繳 {{ formatAmount(bills[a.id].remaining, a.currency) }}</span>
+              </RouterLink>
+            </template>
           </div>
         </div>
       </AppCard>
@@ -102,7 +109,8 @@ import { useUiStore } from '../stores/ui'
 import { useClock } from '../composables/useClock'
 import { formatAmount } from '../utils/money'
 import { budgetTone } from '../utils/charts'
-import { shortDate } from '../utils/date'
+import { shortDate, today } from '../utils/date'
+import { daysUntil } from '../utils/statement'
 
 // 總覽（SA FR-7）：外幣帳戶依最新匯率換算後併入淨資產
 const RANGES = [{ value: '6', label: '6M' }, { value: '12', label: '12M' }, { value: '0', label: 'ALL' }]
@@ -116,6 +124,7 @@ const d = ref(null)
 const error = ref(false)
 const range = ref('6')
 const trend = ref([])
+const bills = ref({})
 
 const fmt = (v, opt = {}, cur) => formatAmount(v, cur ?? d.value?.base_currency ?? 'TWD', { sign: 'auto', ...opt })
 const visibleGroups = computed(() => accounts.groups.map(g => ({ ...g, items: g.items.filter(a => a.visible) })).filter(g => g.items.length))
@@ -145,13 +154,24 @@ const trendAria = computed(() => trend.value.length ? `淨資產由 ${fmt(trend.
 
 async function load () {
   try {
-    const [res] = await Promise.all([api.get('/reports/dashboard'), accounts.load(), categories.ensure(), fx.load().catch(() => {}), loadTrend()])
+    const [res] = await Promise.all([api.get('/reports/dashboard'), accounts.load(), categories.ensure(), fx.load().catch(() => {}), loadTrend(), loadBills()])
     d.value = res.data
     error.value = false
   } catch {
     error.value = true
   }
 }
+// 信用卡最近一張未繳清的帳單（SD 4.12）
+async function loadBills () {
+  const { data } = await api.get('/statements/open', { silent: true }).catch(() => ({ data: [] }))
+  bills.value = Object.fromEntries(data.map(s => [s.account_id, s]))
+}
+const dueText = (s) => {
+  const n = daysUntil(s.due_date, today())
+  if (n == null) return ''
+  return n < 0 ? `（已逾期 ${-n} 天）` : n === 0 ? '（今天）' : `（剩 ${n} 天）`
+}
+const dueTone = (s) => daysUntil(s.due_date, today()) < 0 ? 'text-exp' : daysUntil(s.due_date, today()) <= 3 ? 'text-warn' : ''
 async function loadTrend () {
   trend.value = (await api.get('/reports/net-worth', { params: { months: range.value }, silent: true }).catch(() => ({ data: { points: [] } }))).data.points
 }

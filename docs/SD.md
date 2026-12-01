@@ -228,6 +228,7 @@ do-accounts/
 | entries | array | 分錄，見下表 |
 | investment | object / null | `kind = investment` 時的投資明細，見 2.6 |
 | import_batch_id | string / null | 由哪一次匯入建立 |
+| statement_id | string / null | 只有繳信用卡帳單的轉帳：對應的 `card_statements`（SD 2.12、4.12）；索引 `{ user_id, statement_id }`（sparse） |
 | version | long | 樂觀鎖版本（Spring Data `@Version`）；每次修改自動加 1，用來偵測「載入後已被別處修改」 |
 | created_at / updated_at | Date | |
 
@@ -383,7 +384,26 @@ erDiagram
     SECURITIES ||--o{ INVESTMENT : security_id
     SECURITIES ||--o{ PRICES : security_id
     IMPORT_BATCHES ||--o{ TRANSACTIONS : import_batch_id
+    ACCOUNTS ||--o{ CARD_STATEMENTS : account_id
+    CARD_STATEMENTS ||--o{ TRANSACTIONS : statement_id
 ```
+
+### 2.12 card_statements（信用卡帳單）
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| _id | ObjectId | |
+| user_id | string | |
+| account_id | string | 信用卡帳戶（kind = `credit_card`） |
+| closed_on | string | 結帳日：按下「結帳」那天（台北時間） |
+| due_date | string / null | 繳款期限 |
+| amount | Decimal128 | 應繳金額（帳戶幣別），結帳當下固定：−(勾選交易對這張卡的影響合計)；退款大於消費時為負 |
+| transaction_ids | string[] | 帳單內的交易；一筆交易只會在一張帳單 |
+| period_from / period_to | string | 帳單內交易的最早、最晚日期 |
+| note | string | |
+| created_at | Date | |
+
+索引：`{ user_id, account_id, closed_on: -1 }`。帳單**不存已繳金額**：已繳 = `statement_id` 指向它的轉帳轉入這張卡的金額合計（與「帳戶不存餘額」同一原則）。
 
 ---
 
@@ -534,8 +554,21 @@ public record TransactionRequest(
 | GET / POST / PUT / DELETE | `/api/import/templates[/{id}]` | 匯入範本 `{ name, mapping }` |
 | POST | `/api/import/trades/preview`、`/commit` | 投資交易匯入（階段 4） |
 | GET | `/api/export/transactions?from&to&kind&account_id&category_id&tag&q` | 交易 CSV（篩選條件同明細列表），舊到新 |
-| GET | `/api/export/backup` | 完整 JSON 備份下載：`{ format: "do-accounts-backup", version: 2, exported_at, base_currency, settings, accounts, categories, transactions, budgets, manual_rates, import_templates, securities }`（第 2 版加入投資用到的證券；還原時依市場＋代號對應既有證券，第 1 版的檔案也能還原） |
+| GET | `/api/export/backup` | 完整 JSON 備份下載：`{ format: "do-accounts-backup", version: 3, exported_at, base_currency, settings, accounts, categories, transactions, budgets, manual_rates, import_templates, securities, card_statements }`（第 2 版加入投資用到的證券，還原時依市場＋代號對應既有證券；第 3 版加入信用卡帳單，還原時交易與帳單換成新 id 並重新對應；舊版的檔案也能還原） |
 | POST | `/api/import/backup` | 從 JSON 還原（只限還沒有任何交易的帳號；先檢查參照完整，全部換成新 id 寫入；回傳各類筆數） |
+
+### 3.11 信用卡帳單 `/api/accounts/{id}/statements`、`/api/statements`
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| GET | `/api/accounts/{id}/statements` | 帳單列表（新到舊）：`[{ id, account_id, account_name, currency, closed_on, due_date, amount, paid, remaining, status: unpaid / partial / paid, period_from, period_to, count, note }]`；非信用卡回 422 |
+| GET | `/api/accounts/{id}/statements/unbilled` | 還沒進過帳單的交易：`{ items: [{ transaction, amount }], total }`；amount 為對這張卡的影響（消費負、退款正），不含轉入（繳卡費）；total 為應繳 |
+| POST | `/api/accounts/{id}/statements` | 結帳 `{ transaction_ids, due_date, note }`；有交易已在其他帳單或已刪除 → 409 |
+| GET | `/api/accounts/{id}/statements/{sid}` | `{ statement, items: [{ transaction, amount }], payments: [transaction] }`；已刪除的交易不列出 |
+| DELETE | `/api/accounts/{id}/statements/{sid}` | 只有沒有繳費紀錄的帳單能刪除，否則 422 |
+| GET | `/api/statements/open` | 每張信用卡最近一張未繳清的帳單（總覽） |
+
+轉帳的 `POST／PUT /api/transactions` body 可帶 `statement_id`：指定繳哪一張帳單（必須是轉入的那張卡的帳單，否則 422）；空字串取消對應；不帶（null）維持原本的對應，原本的對應不再適用時自動取消（表格編輯、匯入都不帶）。
 
 ---
 
@@ -816,6 +849,14 @@ sequenceDiagram
 - **用在哪**：投資頁的持倉、摘要與總覽的淨資產採用「今天的盤中價優先，直到今天的收盤價進來」；淨資產趨勢、報表、每月 Email、K 線圖一律用收盤價。
 - **失敗**：保留先前抓到的盤中價，顯示「盤中價更新失敗（11:05），目前顯示 10:32 更新的盤中價」；今天沒抓成功過就顯示「…，目前顯示收盤價」。
 - **畫面**：持倉表現價下方標示「盤中 11/12 10:29」或「收盤 11/06 TWSE」，持倉標題列顯示目前採用盤中價或收盤價與時間。
+
+### 4.12 信用卡手動結帳（`CardStatementService`）
+
+- **不自動切期間**：使用者決定何時結帳、哪些交易進帳單。未結帳 = 這張卡的交易中，有非 `transfer_in` 分錄、且不在任何帳單 `transaction_ids` 裡的；每筆的金額 = 這些分錄的合計（消費負、退款正）。繳卡費（轉入）不算消費。
+- **結帳**：前端預設全選，可取消勾選；後端重新確認勾選的都還是未結帳（否則 409），金額固定為 −合計。之後修改或刪除其中的交易不改帳單金額，帳單明細只列出還存在的交易。
+- **繳費**：仍是轉帳（不計入收支，避免同一筆錢算兩次支出），以 `statement_id` 連到帳單。已繳 = 這些轉帳轉入這張卡的金額；剩餘 = max(0, 應繳 − 已繳)；狀態：剩餘 0 → 已繳清，已繳 0 → 未繳，其他 → 部分繳。
+- **刪除**：只限沒有繳費紀錄的帳單；刪除後交易回到未結帳。
+- **畫面**：信用卡帳戶頁的「帳單」區（結帳視窗、展開帳單內容與繳費紀錄、繳費按鈕、刪除）；記帳視窗轉入信用卡時多一個「繳費」下拉（選帳單且金額空白時帶入剩餘金額）；明細列標示「繳卡費」；總覽信用卡下方顯示最近一張未繳清帳單。繳款期限預設值依帳戶的繳款日算出今天以後最近的一天（`utils/statement.js`）。
 
 ## 5. 前端設計
 
