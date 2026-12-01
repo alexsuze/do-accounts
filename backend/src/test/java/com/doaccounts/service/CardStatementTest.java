@@ -57,13 +57,14 @@ class CardStatementTest {
         Transaction b = spend("300", "2026-11-20");
         Transaction late = spend("200", "2026-11-29");
         f.txService.create(ME, Fixture.income(card.id, salary.id, "100", "2026-11-21"));   // 退款
-        f.txService.create(ME, Fixture.transfer(bank.id, card.id, "50", null, null, "2026-11-10")); // 轉入不算消費
+        Transaction early = f.txService.create(ME, Fixture.transfer(bank.id, card.id, "50", null, null, "2026-11-10")); // 沒指定帳單的繳款
 
         var unbilled = f.statementService.unbilled(ME, card.id);
-        assertEquals(4, unbilled.items().size(), "消費 3 筆＋退款 1 筆，轉入不列");
-        eq("900", unbilled.total());
+        assertEquals(5, unbilled.items().size(), "消費 3 筆＋退款 1 筆＋沒指定帳單的繳款 1 筆");
+        eq("850", unbilled.total());
+        assertEquals("payment", unbilled.items().stream().filter(i -> i.id().equals(early.id)).findFirst().orElseThrow().type());
 
-        var refund = unbilled.items().stream().filter(i -> i.amount().signum() > 0).findFirst().orElseThrow().transaction();
+        var refund = unbilled.items().stream().filter(i -> "spending".equals(i.type()) && i.amount().signum() > 0).findFirst().orElseThrow().transaction();
         var s = f.statementService.create(ME, card.id, new CreateRequest(List.of(a.id, b.id, refund.id), "2026-12-15", null));
         eq("700", s.amount());
         assertEquals("unpaid", s.status());
@@ -72,7 +73,7 @@ class CardStatementTest {
         assertEquals(Dates.today().toString(), s.closedOn());
 
         var rest = f.statementService.unbilled(ME, card.id);
-        assertEquals(List.of(late.id), rest.items().stream().map(i -> i.transaction().id).toList(), "沒勾的留到下次");
+        assertEquals(List.of(early.id, late.id), rest.items().stream().map(i -> i.id()).toList(), "沒勾的留到下次");
         // 已在帳單裡的不能再結一次
         assertThrows(ResponseStatusException.class,
                 () -> f.statementService.create(ME, card.id, new CreateRequest(List.of(a.id), null, null)));
@@ -153,6 +154,47 @@ class CardStatementTest {
         f.txService.delete(ME, p.id);
         f.statementService.delete(ME, card.id, s.id());
         assertEquals(1, f.statementService.unbilled(ME, card.id).items().size(), "刪除帳單後交易回到未結帳");
+    }
+
+    /** 開始記帳前的欠款＋之後的消費－沒指定帳單的繳款＝銀行帳單（上期應繳 − 已繳 + 本期消費） */
+    @Test
+    void openingDebtAndEarlierPaymentsMatchTheBankStatement() {
+        Account cube = f.account(ME, "國泰卡", "credit_card", "TWD", "-122353", "2026-11-09");
+        f.txService.create(ME, Fixture.expense(cube.id, food.id, "25384", "2026-11-20"));
+        Transaction paid = f.txService.create(ME, Fixture.transfer(bank.id, cube.id, "76559", null, null, "2026-11-13"));
+
+        var u = f.statementService.unbilled(ME, cube.id);
+        assertEquals("opening", u.items().getFirst().type());
+        eq("-122353", u.items().getFirst().amount());
+        eq("71178", u.total());
+
+        var ids = u.items().stream().map(i -> i.id()).toList();
+        var s = f.statementService.create(ME, cube.id, new CreateRequest(ids, "2026-12-13", null));
+        eq("71178", s.amount());
+        assertEquals("2026-11-09", s.periodFrom());
+        var d = f.statementService.detail(ME, cube.id, s.id());
+        assertEquals(3, d.items().size());
+        assertEquals("opening", d.items().getFirst().type());
+        assertTrue(f.statementService.unbilled(ME, cube.id).items().isEmpty(), "期初欠款只會進一張帳單");
+
+        // 已算成前期已繳的轉帳不能再指定帳單
+        var r = Fixture.transfer(bank.id, cube.id, "76559", null, null, "2026-11-13");
+        long v = paid.version;
+        assertThrows(ResponseStatusException.class, () -> f.txService.update(ME, paid.id, withStatement(
+                new TransactionRequest(r.kind(), r.date(), r.title(), null, null, null, r.accountId(), r.amount(), r.toAccountId(), null, null, null, v), s.id())));
+
+        // 繳清
+        pay71178(cube, s.id());
+        assertEquals("paid", f.statementService.list(ME, cube.id).getFirst().status());
+
+        // 刪除帳單（先刪繳費）後期初欠款回到未結帳
+        f.transactions.removeIf(t -> s.id().equals(t.statementId));
+        f.statementService.delete(ME, cube.id, s.id());
+        assertEquals("opening", f.statementService.unbilled(ME, cube.id).items().getFirst().type());
+    }
+
+    private void pay71178(Account cube, String statementId) {
+        f.txService.create(ME, withStatement(Fixture.transfer(bank.id, cube.id, "71178", null, null, "2026-12-10"), statementId));
     }
 
     @Test
