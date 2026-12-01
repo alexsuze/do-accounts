@@ -46,6 +46,9 @@ public class Transaction {
     public List<Entry> entries = new ArrayList<>();
     @Field("import_batch_id")
     public String importBatchId;
+    /** 繳信用卡帳單的轉帳：對應的帳單（card_statements）；其他交易為 null（SD 2.12） */
+    @Field("statement_id")
+    public String statementId;
     /** kind = investment 時的投資明細（SD 2.6） */
     public Investment investment;
     /** 樂觀鎖（SD ADR-13） */

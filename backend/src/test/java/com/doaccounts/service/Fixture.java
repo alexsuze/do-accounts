@@ -11,6 +11,7 @@ import com.doaccounts.model.User;
 import com.doaccounts.model.Candle;
 import com.doaccounts.model.CandleMonth;
 import com.doaccounts.model.Category;
+import com.doaccounts.model.CardStatement;
 import com.doaccounts.model.IntradayQuote;
 import com.doaccounts.model.IntradayStatus;
 import com.doaccounts.model.Transaction;
@@ -27,6 +28,7 @@ import com.doaccounts.repository.IntradayStatusRepository;
 import com.doaccounts.repository.CandleMonthRepository;
 import com.doaccounts.repository.SecurityRepository;
 import com.doaccounts.repository.CategoryRepository;
+import com.doaccounts.repository.CardStatementRepository;
 import com.doaccounts.repository.TransactionRepository;
 import com.doaccounts.service.AccountService.AccountRequest;
 import com.doaccounts.service.TransactionService.TransactionRequest;
@@ -68,6 +70,7 @@ class Fixture {
     final List<Security> securities = new ArrayList<>();
     final List<Price> prices = new ArrayList<>();
     final List<Candle> candles = new ArrayList<>();
+    final List<CardStatement> statements = new ArrayList<>();
     final List<IntradayQuote> intradayQuotes = new ArrayList<>();
     final List<IntradayStatus> intradayStatuses = new ArrayList<>();
     /** 假的盤中價來源（null 表示連不到）與時鐘 */
@@ -84,6 +87,7 @@ class Fixture {
     final CategoryRepository categoryRepo = mock(CategoryRepository.class);
     final TransactionRepository txRepo = mock(TransactionRepository.class);
     final LedgerQueries ledger = mock(LedgerQueries.class);
+    final CardStatementRepository statementRepo = mock(CardStatementRepository.class);
     final BudgetRepository budgetRepo = mock(BudgetRepository.class);
     final ExchangeRateRepository fxRepo = mock(ExchangeRateRepository.class);
     final ImportBatchRepository batchRepo = mock(ImportBatchRepository.class);
@@ -108,7 +112,8 @@ class Fixture {
 
     final AccountService accountService = new AccountService(accountRepo, ledger);
     final CategoryService categoryService = new CategoryService(categoryRepo, ledger);
-    final TransactionService txService = new TransactionService(txRepo, ledger, accountService, categoryService);
+    final CardStatementService statementService = new CardStatementService(statementRepo, ledger, accountService);
+    final TransactionService txService = new TransactionService(txRepo, ledger, accountService, categoryService, statementService);
     final TransactionBatchService batchService = new TransactionBatchService(txRepo, ledger, txService);
     final FxService fxService = new FxService(fxRepo);
     final BudgetService budgetService = new BudgetService(budgetRepo, categoryService, accountService, ledger, fxService);
@@ -123,7 +128,7 @@ class Fixture {
 
     final ImportService importService = new ImportService(txRepo, ledger, txService, accountService, categoryService, batchRepo, templateRepo);
     final ExportService exportService = new ExportService(accountService, categoryService);
-    final BackupService backupService = new BackupService(userRepo, accountRepo, categoryRepo, txRepo, budgetRepo, fxRepo, templateRepo, ledger, categoryService, securityRepo);
+    final BackupService backupService = new BackupService(userRepo, accountRepo, categoryRepo, txRepo, budgetRepo, fxRepo, templateRepo, ledger, categoryService, securityRepo, statementRepo);
 
     /** 本位幣 TWD 的使用者 */
     final User me = user(ME);
@@ -210,6 +215,17 @@ class Fixture {
                 .filter(x -> inv.getArgument(0).equals(x.userId) && x.securityId.equals(inv.getArgument(1)) && x.date.equals(inv.getArgument(2))).findFirst());
         when(ledger.earliestDate(anyString(), anyString())).thenAnswer(inv -> byAccount(inv.getArgument(0), inv.getArgument(1)).stream().map(t -> t.date).findFirst());
         when(ledger.byAccount(anyString(), anyString())).thenAnswer(inv -> byAccount(inv.getArgument(0), inv.getArgument(1)));
+        when(ledger.payments(anyString(), anyCollection())).thenAnswer(inv -> mine(inv.getArgument(0)).stream()
+                .filter(t -> t.statementId != null && ((Collection<?>) inv.getArgument(1)).contains(t.statementId)).toList());
+        when(statementRepo.save(any(CardStatement.class))).thenAnswer(inv -> store(statements, inv.getArgument(0), "st"));
+        when(statementRepo.findById(anyString())).thenAnswer(inv -> statements.stream().filter(x -> x.id.equals(inv.getArgument(0))).findFirst());
+        when(statementRepo.findByUserId(anyString())).thenAnswer(inv -> statements.stream().filter(x -> x.userId.equals(inv.getArgument(0))).toList());
+        when(statementRepo.findByUserIdAndAccountIdOrderByClosedOnDesc(anyString(), anyString())).thenAnswer(inv -> statements.stream()
+                .filter(x -> x.userId.equals(inv.getArgument(0)) && x.accountId.equals(inv.getArgument(1)))
+                .sorted((a, b) -> b.closedOn.compareTo(a.closedOn)).toList());
+        doAnswer(inv -> statements.remove((CardStatement) inv.getArgument(0))).when(statementRepo).delete(any(CardStatement.class));
+        doAnswer(inv -> { statements.removeAll(List.copyOf((Collection<?>) inv.getArgument(0))); return null; }).when(statementRepo).deleteAll(anyCollection());
+        when(statementRepo.saveAll(anyList())).thenAnswer(inv -> { List<CardStatement> l = inv.getArgument(0); l.forEach(x -> store(statements, x, "st")); return l; });
         when(ledger.findByIds(anyString(), anyCollection())).thenAnswer(inv -> mine(inv.getArgument(0)).stream().filter(t -> ((Collection<?>) inv.getArgument(1)).contains(t.id)).toList());
         when(ledger.countUsingCategories(anyString(), anyCollection())).thenAnswer(inv -> mine(inv.getArgument(0)).stream()
                 .filter(t -> ((Collection<?>) inv.getArgument(1)).contains(t.categoryId)).count());

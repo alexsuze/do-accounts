@@ -38,19 +38,32 @@ public class TransactionService {
     private final LedgerQueries ledger;
     private final AccountService accounts;
     private final CategoryService categories;
+    private final CardStatementService statements;
 
-    public TransactionService(TransactionRepository repo, LedgerQueries ledger, AccountService accounts, CategoryService categories) {
+    public TransactionService(TransactionRepository repo, LedgerQueries ledger, AccountService accounts, CategoryService categories,
+                              CardStatementService statements) {
         this.repo = repo;
         this.ledger = ledger;
         this.accounts = accounts;
         this.categories = categories;
+        this.statements = statements;
     }
 
-    /** 金額一律正數；方向由 kind 決定（SD 3.4） */
+    /**
+     * 金額一律正數；方向由 kind 決定（SD 3.4）。
+     * statementId：繳信用卡帳單的轉帳要對應的帳單；null 表示維持原本的對應，空字串表示取消對應（SD 4.12）。
+     */
     public record TransactionRequest(String kind, String date, String title, String note, List<String> tags,
                                      String categoryId, String accountId, BigDecimal amount,
                                      String toAccountId, BigDecimal toAmount, BigDecimal fee, String feeCategoryId,
-                                     Long version) {}
+                                     Long version, String statementId) {
+        /** 不指定帳單（匯入、表格編輯等） */
+        public TransactionRequest(String kind, String date, String title, String note, List<String> tags,
+                                  String categoryId, String accountId, BigDecimal amount,
+                                  String toAccountId, BigDecimal toAmount, BigDecimal fee, String feeCategoryId, Long version) {
+            this(kind, date, title, note, tags, categoryId, accountId, amount, toAccountId, toAmount, fee, feeCategoryId, version, null);
+        }
+    }
 
     public record Totals(BigDecimal income, BigDecimal expense) {
         static Totals zero() { return new Totals(BigDecimal.ZERO, BigDecimal.ZERO); }
@@ -195,9 +208,11 @@ public class TransactionService {
 
         BigDecimal amount = on("amount", () -> Currencies.check(req.amount(), from.currency, true, "金額"));
         String categoryId = null;
+        String statementId = null;
         List<Entry> entries;
         if (Transaction.TRANSFER.equals(kind)) {
             Account to = on("to_account_id", () -> usable(lk, req.toAccountId(), date));
+            statementId = statementFor(userId, t, req, to);
             if (to.id.equals(from.id)) throw field("to_account_id", bad("轉出與轉入帳戶不能相同"));
             BigDecimal toAmount;
             if (from.currency.equals(to.currency)) {
@@ -232,7 +247,25 @@ public class TransactionService {
         t.note = note;
         t.tags = tags;
         t.categoryId = categoryId;
+        t.statementId = statementId;
         t.entries = new ArrayList<>(entries);
+    }
+
+    /**
+     * 繳費對應的帳單（SD 4.12）。request 沒帶時沿用原本的對應；原本的對應已不適用（例如改了轉入帳戶）就自動取消。
+     */
+    private String statementFor(String userId, Transaction t, TransactionRequest req, Account to) {
+        String requested = req.statementId();
+        if (requested == null) {
+            if (t.statementId == null) return null;
+            try {
+                return statements.forPayment(userId, t.statementId, to.id).id;
+            } catch (ResponseStatusException e) {
+                return null;
+            }
+        }
+        if (requested.isBlank()) return null;
+        return on("statement_id", () -> statements.forPayment(userId, requested, to.id).id);
     }
 
     private static <T> T on(String field, java.util.function.Supplier<T> s) {

@@ -38,6 +38,8 @@
         <p v-if="crossCurrency" class="num m-0 flex flex-wrap gap-x-4 gap-y-1 rounded-[10px] border border-dashed border-line px-3.5 py-2.5 text-[13px] text-muted">
           <span>跨幣別轉帳</span><span v-if="rateText" class="text-accent">{{ rateText }}</span>
         </p>
+        <SelectField v-if="statementOpts.length > 1" v-model="form.statement_id" label="繳費（選填）" :options="statementOpts" :error="errors.statement_id"
+          hint="轉入信用卡時可指定繳哪一張帳單；繳卡費是轉帳，不計入支出" />
         <div class="grid gap-3 sm:grid-cols-2">
           <MoneyInput v-model="form.fee" :currency="fromAccount?.currency || 'TWD'" label="手續費（選填，記為支出）" :error="errors.fee" />
           <TextField v-model="form.title" label="項目（選填）" :maxlength="100" placeholder="轉帳" />
@@ -86,17 +88,18 @@ import { useUiStore } from '../stores/ui'
 import { toast } from '../stores/toast'
 import { TX_KINDS } from '../utils/labels'
 import { today } from '../utils/date'
-import { digitsOf } from '../utils/money'
+import { digitsOf, formatAmount } from '../utils/money'
 import { decimalsError, evaluate, toAmountString } from '../utils/expr'
 
 // 記帳視窗（SA UC-02、FR-3.1～3.8）。開關由 ui.txDialog 控制，任何頁面都能開
 const LAST_ACCOUNT = 'do-accounts:last-account'
+const NO_STATEMENT = '__none__'
 const ui = useUiStore()
 const accounts = useAccountsStore()
 const categories = useCategoriesStore()
 const tone = { expense: 'border-exp text-exp', income: 'border-inc text-inc', transfer: 'border-accent text-accent' }
 
-const empty = () => ({ kind: 'expense', date: today(), title: '', note: '', tags: '', category_id: null, account_id: null, amount: '', to_account_id: null, to_amount: '', fee: '' })
+const empty = () => ({ kind: 'expense', date: today(), title: '', note: '', tags: '', category_id: null, account_id: null, amount: '', to_account_id: null, to_amount: '', fee: '', statement_id: null })
 const form = reactive(empty())
 const errors = reactive({})
 const editing = ref(null)
@@ -105,6 +108,8 @@ const continuous = ref(false)
 const confirmDelete = ref(false)
 const suggestions = ref([])
 const amountEl = ref(null)
+/** 轉入信用卡時，這張卡的帳單（未繳清的，加上目前已對應的那張） */
+const statements = ref([])
 
 const fromAccount = computed(() => accounts.byId(form.account_id))
 const toAccount = computed(() => accounts.byId(form.to_account_id))
@@ -113,6 +118,14 @@ const keep = computed(() => [form.account_id, form.to_account_id].filter(Boolean
 const accountOpts = computed(() => accountOptions(accounts.list, { keep: keep.value }))
 const categoryOpts = computed(() => categoryOptions(categories.tree(form.kind)))
 const minDate = computed(() => [fromAccount.value?.opening_date, form.kind === 'transfer' ? toAccount.value?.opening_date : null].filter(Boolean).sort().at(-1) || undefined)
+const statementOpts = computed(() => {
+  if (form.kind !== 'transfer' || toAccount.value?.kind !== 'credit_card') return []
+  const cur = toAccount.value.currency
+  const opts = statements.value
+    .filter(s => s.status !== 'paid' || s.id === form.statement_id)
+    .map(s => ({ value: s.id, label: `${s.closed_on} 結帳 · 應繳 ${formatAmount(s.amount, cur)}${s.status === 'paid' ? '（已繳清）' : s.status === 'partial' ? ` · 剩 ${formatAmount(s.remaining, cur)}` : ''}` }))
+  return opts.length ? [{ value: NO_STATEMENT, label: '不指定帳單' }, ...opts] : []
+})
 const rateText = computed(() => {
   try {
     const a = evaluate(form.amount); const b = evaluate(form.to_amount)
@@ -120,6 +133,23 @@ const rateText = computed(() => {
     const [big, small, bigCur, smallCur] = a.gte(b) ? [a, b, fromAccount.value.currency, toAccount.value.currency] : [b, a, toAccount.value.currency, fromAccount.value.currency]
     return `實際匯率 1 ${smallCur} = ${big.div(small).toDecimalPlaces(4).toString()} ${bigCur}`
   } catch { return '' }
+})
+
+// 轉入帳戶換成信用卡時讀它的帳單；換掉就清掉對應
+watch(() => [form.kind, form.to_account_id, ui.txDialog?.key], async ([kind, to]) => {
+  const card = kind === 'transfer' ? accounts.byId(to) : null
+  if (card?.kind !== 'credit_card') { statements.value = []; if (form.statement_id) form.statement_id = null; return }
+  try {
+    const { data } = await api.get(`/accounts/${card.id}/statements`, { silent: true })
+    if (form.to_account_id !== card.id) return
+    statements.value = data
+    if (form.statement_id && !data.some(s => s.id === form.statement_id)) form.statement_id = null
+  } catch { statements.value = [] }
+})
+// 選了帳單而且金額還沒填，帶入剩餘金額
+watch(() => form.statement_id, (id) => {
+  const s = statements.value.find(x => x.id === id)
+  if (s && !String(form.amount ?? '').trim() && fromAccount.value?.currency === toAccount.value?.currency) form.amount = String(s.remaining)
 })
 
 // ---- 開啟時填入資料 ----
@@ -155,7 +185,8 @@ function fromTransaction (t) {
     amount: main ? String(Math.abs(Number(main.amount))) : '',
     to_account_id: e('transfer_in')?.account_id ?? null,
     to_amount: e('transfer_in') ? String(e('transfer_in').amount) : '',
-    fee: fee ? String(-Number(fee.amount)) : ''
+    fee: fee ? String(-Number(fee.amount)) : '',
+    statement_id: t.statement_id ?? null
   }
 }
 
@@ -231,6 +262,8 @@ function buildBody () {
     body.to_account_id = form.to_account_id
     if (crossCurrency.value) body.to_amount = amountOf('to_amount', toAccount.value.currency, '轉入金額', true)
     body.fee = amountOf('fee', cur, '手續費', false)
+    // 明確送出：空字串表示不對應帳單（後端 null 代表維持原狀）
+    body.statement_id = form.statement_id && form.statement_id !== NO_STATEMENT ? form.statement_id : ''
   } else {
     if (!body.title) errors.title = '請輸入項目名稱'
     if (!form.category_id) errors.category_id = '請選擇分類'
@@ -253,7 +286,7 @@ async function save () {
     ui.ledgerChanged()
     accounts.load().catch(() => {})
     if (continuous.value && !editing.value) {
-      Object.assign(form, { title: '', amount: '', note: '', tags: '', to_amount: '', fee: '' })
+      Object.assign(form, { title: '', amount: '', note: '', tags: '', to_amount: '', fee: '', statement_id: null })
       await nextTick()
       amountEl.value?.focus()
     } else close()

@@ -47,6 +47,7 @@ const meta = computed(() => {
   if (t.kind === 'transfer') {
     const fee = entry('fee')
     const parts = [`${acct(entry('transfer_out')?.account_id)?.name ?? '?'} → ${acct(entry('transfer_in')?.account_id)?.name ?? '?'}`]
+    if (t.statement_id && t.title !== '繳卡費') parts.unshift('繳卡費')
     if (fee) parts.push(`手續費 ${formatAmount(-fee.amount, currency.value)}`)
     if (t.tags?.length) parts.push(t.tags.map(x => '#' + x).join(' '))
     return parts.join(' · ')

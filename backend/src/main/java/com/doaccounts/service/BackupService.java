@@ -2,6 +2,7 @@ package com.doaccounts.service;
 
 import com.doaccounts.model.Account;
 import com.doaccounts.model.Budget;
+import com.doaccounts.model.CardStatement;
 import com.doaccounts.model.Category;
 import com.doaccounts.model.ExchangeRate;
 import com.doaccounts.model.ImportTemplate;
@@ -11,6 +12,7 @@ import com.doaccounts.model.Transaction.Entry;
 import com.doaccounts.model.User;
 import com.doaccounts.repository.AccountRepository;
 import com.doaccounts.repository.BudgetRepository;
+import com.doaccounts.repository.CardStatementRepository;
 import com.doaccounts.repository.CategoryRepository;
 import com.doaccounts.repository.ExchangeRateRepository;
 import com.doaccounts.repository.ImportTemplateRepository;
@@ -42,7 +44,7 @@ public class BackupService {
 
     public static final String FORMAT = "do-accounts-backup";
     /** 2：加入投資（證券與投資交易） */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
     static final int CHUNK = 500;
 
     private final UserRepository users;
@@ -55,11 +57,14 @@ public class BackupService {
     private final LedgerQueries ledger;
     private final CategoryService categories;
     private final SecurityRepository securityRepo;
+    private final CardStatementRepository statementRepo;
 
     public BackupService(UserRepository users, AccountRepository accountRepo, CategoryRepository categoryRepo, TransactionRepository txRepo,
                          BudgetRepository budgetRepo, ExchangeRateRepository fxRepo, ImportTemplateRepository templateRepo,
-                         LedgerQueries ledger, CategoryService categories, SecurityRepository securityRepo) {
+                         LedgerQueries ledger, CategoryService categories, SecurityRepository securityRepo,
+                         CardStatementRepository statementRepo) {
         this.securityRepo = securityRepo;
+        this.statementRepo = statementRepo;
         this.users = users;
         this.accountRepo = accountRepo;
         this.categoryRepo = categoryRepo;
@@ -71,11 +76,14 @@ public class BackupService {
         this.categories = categories;
     }
 
-    /** securities：投資交易用到的證券（證券全站共用，還原時依市場＋代號對應；版本 1 的備份沒有這個欄位） */
+    /**
+     * securities：投資交易用到的證券（證券全站共用，還原時依市場＋代號對應；版本 1 的備份沒有這個欄位）。
+     * cardStatements：信用卡帳單（版本 3 起）。
+     */
     public record Backup(String format, int version, Instant exportedAt, String baseCurrency, User.Settings settings,
                          List<Account> accounts, List<Category> categories, List<Transaction> transactions,
                          List<Budget> budgets, List<ExchangeRate> manualRates, List<ImportTemplate> importTemplates,
-                         List<Security> securities) {}
+                         List<Security> securities, List<CardStatement> cardStatements) {}
 
     public record RestoreResult(int accounts, int categories, int transactions, int budgets, int manualRates, int importTemplates) {}
 
@@ -89,7 +97,8 @@ public class BackupService {
         securityRepo.findAllById(secIds).forEach(secs::add);
         return new Backup(FORMAT, VERSION, Instant.now(), FxService.baseOf(user), user.settingsOrDefault(),
                 accs, categoryRepo.findByUserId(user.id), txs, budgetRepo.findByUserId(user.id),
-                fxRepo.findByUserIdOrderByDateDesc(user.id), templateRepo.findByUserIdOrderByNameAsc(user.id), secs);
+                fxRepo.findByUserIdOrderByDateDesc(user.id), templateRepo.findByUserIdOrderByNameAsc(user.id), secs,
+                statementRepo.findByUserId(user.id));
     }
 
     public RestoreResult restore(User user, Backup b) {
@@ -105,6 +114,7 @@ public class BackupService {
         List<ExchangeRate> rates = nz(b.manualRates());
         List<ImportTemplate> tpls = nz(b.importTemplates());
         List<Security> secs = nz(b.securities());
+        List<CardStatement> stmts = nz(b.cardStatements());
 
         // 舊 id → 新 id；同時檢查參照都存在，有問題就整個不還原
         Map<String, String> accId = new HashMap<>();
@@ -128,6 +138,11 @@ public class BackupService {
             if (!secIds.contains(t.investment.securityId)) throw bad("投資交易「" + t.title + "」的證券不存在");
         }
         for (Budget x : buds) if (x.categoryId != null) map(catId, x.categoryId, "預算的分類不存在");
+        Map<String, String> stmtId = new HashMap<>();
+        for (CardStatement x : stmts) {
+            stmtId.put(require(x.id, "帳單缺少 id"), newId());
+            map(accId, x.accountId, "帳單的信用卡帳戶不存在");
+        }
 
         // 清掉目前的設定（帳號沒有交易，所以帳戶都沒有餘額變動）
         accountRepo.deleteAll(accountRepo.findByUserId(user.id));
@@ -135,6 +150,7 @@ public class BackupService {
         budgetRepo.deleteAll(budgetRepo.findByUserId(user.id));
         fxRepo.deleteAll(fxRepo.findByUserIdOrderByDateDesc(user.id));
         templateRepo.deleteAll(templateRepo.findByUserIdOrderByNameAsc(user.id));
+        statementRepo.deleteAll(statementRepo.findByUserId(user.id));
 
         try {
             // 證券全站共用：同市場同代號的直接沿用，沒有才新增
@@ -160,8 +176,12 @@ public class BackupService {
                 if (c.parentId != null) c.parentId = catId.get(c.parentId);
             }
             categoryRepo.saveAll(cats);
+            Map<String, String> txId = new HashMap<>();
             for (Transaction t : txs) {
+                String oldTx = t.id;
                 t.id = newId();
+                if (oldTx != null) txId.put(oldTx, t.id);
+                t.statementId = t.statementId == null ? null : stmtId.get(t.statementId);
                 t.userId = user.id;
                 t.version = null;
                 t.importBatchId = null;
@@ -182,6 +202,13 @@ public class BackupService {
                 if (x.categoryId != null) x.categoryId = catId.get(x.categoryId);
             }
             budgetRepo.saveAll(buds);
+            for (CardStatement x : stmts) {
+                x.id = stmtId.get(x.id);
+                x.userId = user.id;
+                x.accountId = accId.get(x.accountId);
+                x.transactionIds = new ArrayList<>(nz(x.transactionIds).stream().map(txId::get).filter(Objects::nonNull).toList());
+            }
+            statementRepo.saveAll(stmts);
             for (ExchangeRate r : rates) {
                 r.id = null;
                 r.userId = user.id;
@@ -214,6 +241,7 @@ public class BackupService {
             budgetRepo.deleteAll(budgetRepo.findByUserId(userId));
             fxRepo.deleteAll(fxRepo.findByUserIdOrderByDateDesc(userId));
             templateRepo.deleteAll(templateRepo.findByUserIdOrderByNameAsc(userId));
+            statementRepo.deleteAll(statementRepo.findByUserId(userId));
             categories.ensureDefaults(userId);
         } catch (RuntimeException e) {
             log.error("還原失敗後清除資料也失敗，使用者 {} 需人工處理", userId, e);
