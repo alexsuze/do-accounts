@@ -46,3 +46,10 @@ export function daysUntil (date, todayStr) {
   const t = (s) => Date.UTC(...s.split('-').map((v, i) => i === 1 ? Number(v) - 1 : Number(v)))
   return Math.round((t(date) - t(todayStr)) / 86400000)
 }
+
+/**
+ * 總覽信用卡列顯示的金額：餘額扣掉已出帳未繳（只剩還沒結帳的欠款）。例：餘額 −71,678、已出帳未繳 71,178 → −500
+ */
+export function unbilledBalance (balance, outstanding) {
+  return new Decimal(balance ?? 0).plus(new Decimal(outstanding ?? 0)).toString()
+}
